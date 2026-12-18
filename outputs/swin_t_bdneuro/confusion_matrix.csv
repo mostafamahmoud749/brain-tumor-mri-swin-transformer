@@ -1,0 +1,5 @@
+,pred_glioma,pred_meningioma,pred_no_tumor,pred_pituitary
+true_glioma,321,4,3,0
+true_meningioma,0,216,2,3
+true_no_tumor,2,0,115,1
+true_pituitary,0,0,0,222

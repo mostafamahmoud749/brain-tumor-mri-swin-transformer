@@ -1,0 +1,25 @@
+# Python & virtual environment
+.venv/
+.torch_cache/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.DS_Store
+*.log
+
+# Large model weights (hosted on GitHub Releases v1.0 instead of git)
+*.pt
+*.pth
+
+# Third-party dataset (download from Mendeley Data — see README.md)
+BDNeuro-MRI A Bangladeshi Clinical Brain Tumor MRI/
+
+# Private course proposal PDF (contains student IDs)
+braintumormridetailedproposal.pdf
+
+# Machine-specific paths / ad-hoc eval outputs
+outputs/*/config.json
+outputs/*/test_predictions.csv
+outputs/*/misclassified_test_samples.csv
+outputs/*/eval_*/
