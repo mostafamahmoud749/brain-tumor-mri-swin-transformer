@@ -1,11 +1,11 @@
 # Predict on all MRI scans in code/input_images/
-./code/run.sh predict
+python code/predict.py
 
 # Predict on a specific MRI scan
-./code/run.sh predict code/input_images/01_glioma_axial.jpg
+python code/predict.py code/input_images/01_glioma_axial.jpg
 
 # Evaluate on the test set (889 scans)
-./code/run.sh test
+python code/evaluate.py
 
 # Retrain the Swin-Tiny model
-./code/run.sh train
+python code/train.py --model swin_t --run-name swin_t_bdneuro --epochs 20 --batch-size 32 --grad-accum 1 --lr 1e-4
