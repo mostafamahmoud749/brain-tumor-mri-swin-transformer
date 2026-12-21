@@ -19,7 +19,7 @@ BDNeuro-MRI A Bangladeshi Clinical Brain Tumor MRI/
 braintumormridetailedproposal.pdf
 
 # Machine-specific paths / ad-hoc eval outputs
-outputs/*/config.json
-outputs/*/test_predictions.csv
-outputs/*/misclassified_test_samples.csv
-outputs/*/eval_*/
+**/outputs/*/config.json
+**/outputs/*/test_predictions.csv
+**/outputs/*/misclassified_test_samples.csv
+**/outputs/*/eval_*/

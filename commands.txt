@@ -1,0 +1,11 @@
+# Predict on all MRI scans in code/input_images/
+./code/run.sh predict
+
+# Predict on a specific MRI scan
+./code/run.sh predict code/input_images/01_glioma_axial.jpg
+
+# Evaluate on the test set (889 scans)
+./code/run.sh test
+
+# Retrain the Swin-Tiny model
+./code/run.sh train
