@@ -1,3 +1,6 @@
+# Install all required packages (Python 3.15)
+python -m pip install -r code/requirements.txt
+
 # Predict on all MRI scans in code/input_images/
 python code/predict.py
 

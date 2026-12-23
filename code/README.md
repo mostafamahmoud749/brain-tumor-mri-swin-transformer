@@ -82,18 +82,22 @@ Tested on 5 clean, unannotated clinical brain MRI scans from Wikimedia Commons (
 
 ## Setup
 
-### 1. Create Environment & Install Dependencies
+### 1. Create Environment & Install Dependencies (Python 3.15)
+
+Using standard `pip`:
 
 ```bash
-uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python --no-cache \
-  --extra-index-url https://download.pytorch.org/whl/cu124 \
-  --index-strategy unsafe-best-match \
-  torch==2.6.0+cu124 torchvision==0.21.0+cu124 \
-  numpy pillow scikit-learn pandas matplotlib seaborn tqdm
+python -m pip install -r requirements.txt
 ```
 
-*(PyTorch 2.6.0 `cu124` natively supports NVIDIA GPUs from Pascal `sm_61` through Hopper `sm_90`. For CPU-only inference, standard `pip install -r requirements.txt` also works.)*
+Or using `uv` with a local virtual environment:
+
+```bash
+uv venv --python 3.15 .venv
+uv pip install --python .venv/bin/python -r requirements.txt
+```
+
+*(Uses Python 3.15 with PyTorch ≥ 2.15 and torchvision ≥ 0.29. On Linux machines without a CUDA 13–compatible GPU — including legacy Pascal `sm_61` GPUs — install CPU wheels with `uv pip install --python .venv/bin/python --index-url https://download.pytorch.org/whl/cpu torch torchvision` and then install the remaining packages from `requirements.txt`.)*
 
 ### 2. Download the Trained Checkpoint (`v1.0` Release)
 
