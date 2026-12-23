@@ -1,17 +1,23 @@
 """Fine-tune a Swin Transformer on BDNeuro-MRI and evaluate on the held-out test set.
 
-Implements the exact pipeline from the Computer Vision Course project proposal:
+Implements the complete end-to-end deep learning pipeline:
   1. 224x224 resizing, ImageNet channel normalization, training-only augmentations
-     (horizontal flips, mild rotations, affine shifts); untouched val/test splits.
-  2. ImageNet-pretrained Swin Transformer (swin_b / swin_t / swin_s) with a 4-class
-     Dropout + Linear classification head.
-  3. AdamW optimizer, linear warmup + cosine learning-rate decay, label-smoothed
-     cross-entropy loss.
-  4. Full held-out evaluation on the 889-scan test set: accuracy, macro precision,
-     macro recall, macro F1, macro AUROC, 4x4 confusion matrix, ROC curves, and
-     misclassified-scan error analysis.
+     (horizontal flips, ±15° rotations, affine shifts/scales); untouched val/test.
+  2. ImageNet-pretrained Swin Transformer (`swin_t` default, plus `swin_s`/`swin_b`)
+     with a regularized 4-class Dropout + Linear classification head.
+  3. AdamW optimizer with differential learning rates, selective weight decay,
+     2-epoch linear warmup + cosine learning-rate decay, gradient clipping, and
+     label-smoothed cross-entropy loss.
+  4. Best-checkpoint selection by Validation Macro-F1 (val-loss tie-breaker),
+     early stopping, and final held-out test evaluation (with configurable
+     horizontal-flip TTA) generating metrics, CSVs, and publication plots.
 """
 
+# ---------------------------------------------------------------------------
+# Block 1: Standard, Scientific, Deep Learning, and Project Module Imports
+# ---------------------------------------------------------------------------
+# Import CLI parsing, JSON serialization, timing, math, NumPy/Pandas, PyTorch
+# training primitives, tqdm progress bars, and all five custom `src/` modules.
 from __future__ import annotations
 
 import argparse
@@ -55,6 +61,12 @@ from src.visualize import (
 )
 
 
+# ---------------------------------------------------------------------------
+# Block 2: Global Deterministic Random-Seed Initializer
+# ---------------------------------------------------------------------------
+# Fixes pseudorandom generators across Python's `random`, NumPy, CPU PyTorch,
+# and all CUDA devices so weight initialization, data shuffling, and stochastic
+# augmentations remain reproducible across experiments.
 def set_seed(seed: int) -> None:
     """Set random seeds across Python, NumPy, and PyTorch for reproducibility."""
     random.seed(seed)
@@ -64,13 +76,14 @@ def set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
+# ---------------------------------------------------------------------------
+# Block 3: Hardware-Aware Numerical Precision Selector (FP32 vs. FP16 AMP)
+# ---------------------------------------------------------------------------
+# Automatically selects FP32 on CPU and on older Pascal GPUs (sm_60/sm_61 such
+# as NVIDIA Quadro P4000, which lack Tensor Cores and run FP16 slower than
+# FP32), while enabling FP16 Automatic Mixed Precision on Volta+ GPUs (sm_70+).
 def resolve_precision(precision: str, device: torch.device) -> bool:
-    """Decide whether to enable FP16 AMP.
-
-    On Pascal GPUs (sm_60/sm_61 such as Quadro P4000) there are no Tensor Cores and
-    FP16 arithmetic runs far slower than FP32, so 'auto' enables AMP only for Volta+
-    (compute capability >= 7.0).
-    """
+    """Decide whether to enable FP16 AMP based on device compute capability."""
     if device.type != "cuda":
         return False
     if precision == "fp16":
@@ -81,6 +94,15 @@ def resolve_precision(precision: str, device: torch.device) -> bool:
     return major >= 7
 
 
+# ---------------------------------------------------------------------------
+# Block 4: Step-Wise Linear Warmup + Cosine Annealing LR Scheduler
+# ---------------------------------------------------------------------------
+# Returns a `LambdaLR` multiplier function applied equally across all AdamW
+# parameter groups (preserving the 5x head-to-backbone LR ratio):
+#   - Warmup phase (`step < warmup_steps`): linearly ramps from 2% to 100% of
+#     peak LR so random head gradients do not destabilize pretrained weights.
+#   - Cosine decay phase: smoothly anneals LR from peak down to `min_lr`
+#     following `min_ratio + (1 - min_ratio) * 0.5 * (1 + cos(pi * progress))`.
 def build_warmup_cosine_scheduler(
     optimizer: torch.optim.Optimizer,
     total_steps: int,
@@ -104,6 +126,14 @@ def build_warmup_cosine_scheduler(
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
 
+# ---------------------------------------------------------------------------
+# Block 5: Single Training Epoch Loop with Gradient Accumulation & Clipping
+# ---------------------------------------------------------------------------
+# Iterates over every mini-batch in the training DataLoader, performs forward
+# pass (with optional AMP autocast), scales loss by exact accumulation window
+# size (handling trailing partial windows accurately), backpropagates gradients,
+# clips global L2 gradient norm to `grad_clip_norm` to prevent attention spikes,
+# updates AdamW weights, and advances the learning-rate scheduler per step.
 def train_one_epoch(
     model: nn.Module,
     loader: DataLoader,
@@ -119,6 +149,7 @@ def train_one_epoch(
     total_epochs: int,
 ) -> Tuple[float, float]:
     """Run one training epoch with gradient accumulation and gradient clipping."""
+    # Activate training mode (enables Dropout) and clear stale gradients
     model.train()
     optimizer.zero_grad(set_to_none=True)
 
@@ -135,23 +166,28 @@ def train_one_epoch(
     )
 
     for step, (images, targets) in pbar:
+        # Transfer image batch and integer labels to target device (GPU/CPU)
         images = images.to(device, non_blocking=True)
         targets = targets.to(device, non_blocking=True)
 
-        # Compute exact window size for the last partial accumulation window
+        # Compute exact window size so the final partial accumulation window
+        # averages gradients cleanly without under-weighting remaining batches
         window_start = (step // grad_accum_steps) * grad_accum_steps
         window_size = min(grad_accum_steps, num_batches - window_start)
 
+        # Forward pass and label-smoothed cross-entropy loss calculation
         with torch.amp.autocast(device_type=device.type, enabled=use_amp):
             logits = model(images)
             loss = criterion(logits, targets)
 
+        # Backpropagate scaled loss through Swin Transformer layers
         scaled_loss = loss / float(window_size)
         if use_amp and scaler is not None:
             scaler.scale(scaled_loss).backward()
         else:
             scaled_loss.backward()
 
+        # Perform optimizer update on accumulation boundary or final batch
         should_step = ((step + 1) % grad_accum_steps == 0) or (step + 1 == num_batches)
         if should_step:
             if use_amp and scaler is not None:
@@ -167,6 +203,7 @@ def train_one_epoch(
             optimizer.zero_grad(set_to_none=True)
             scheduler.step()
 
+        # Accumulate epoch loss and accuracy metrics for live progress readout
         batch_size = targets.size(0)
         running_loss += float(loss.item()) * batch_size
         preds = logits.argmax(dim=1)
@@ -182,6 +219,14 @@ def train_one_epoch(
     return running_loss / max(total, 1), correct / max(total, 1)
 
 
+# ---------------------------------------------------------------------------
+# Block 6: Validation / Held-Out Test Evaluation Loop (with Optional TTA)
+# ---------------------------------------------------------------------------
+# Switches the network to deterministic evaluation mode (`model.eval()` and
+# `@torch.no_grad()`), runs forward inference over an entire split, optionally
+# averages logits from original and horizontally flipped MRI scans (`tta=True`,
+# exploiting left-right brain symmetry), converts logits to softmax
+# probabilities, and returns average loss, full metrics dict, and raw arrays.
 @torch.no_grad()
 def evaluate_split(
     model: nn.Module,
@@ -201,11 +246,13 @@ def evaluate_split(
     all_targets: List[np.ndarray] = []
     all_probs: List[np.ndarray] = []
 
+    # Stream batches without tracking autograd graphs to maximize speed/memory
     pbar = tqdm(loader, desc=f"[{desc}]", leave=False)
     for images, targets in pbar:
         images = images.to(device, non_blocking=True)
         targets = targets.to(device, non_blocking=True)
 
+        # Compute logits; when TTA is enabled, average original and mirrored scan
         with torch.amp.autocast(device_type=device.type, enabled=use_amp):
             logits = model(images)
             if tta:
@@ -213,6 +260,7 @@ def evaluate_split(
                 logits = 0.5 * (logits + logits_flip)
             loss = criterion(logits, targets)
 
+        # Convert logits to calibrated class probabilities via softmax
         probs = torch.softmax(logits.float(), dim=1)
         batch_size = targets.size(0)
         running_loss += float(loss.item()) * batch_size
@@ -221,6 +269,7 @@ def evaluate_split(
         all_targets.append(targets.cpu().numpy())
         all_probs.append(probs.cpu().numpy())
 
+    # Concatenate all batches and compute full multi-class diagnostic metrics
     y_true = np.concatenate(all_targets, axis=0)
     y_prob = np.concatenate(all_probs, axis=0)
     y_pred = np.argmax(y_prob, axis=1)
@@ -230,6 +279,16 @@ def evaluate_split(
     return avg_loss, metrics, y_true, y_pred, y_prob
 
 
+# ---------------------------------------------------------------------------
+# Block 7: Complete Evaluation Artifact & Visualization Exporter
+# ---------------------------------------------------------------------------
+# Persists every quantitative and visual output for a finished evaluation run:
+#   - `test_metrics.json`              (machine-readable metrics + CM)
+#   - `classification_report.txt`      (human-readable summary report)
+#   - `confusion_matrix.csv`           (4x4 tabular confusion matrix)
+#   - `test_predictions.csv`           (all 889 scan-level predictions)
+#   - `misclassified_test_samples.csv` (errors sorted by highest confidence)
+#   - 4 high-resolution PNG charts     (CM, ROC, error grid, benchmark bars)
 def save_test_artifacts(
     output_dir: Path,
     model_name: str,
@@ -244,6 +303,7 @@ def save_test_artifacts(
     output_dir.mkdir(parents=True, exist_ok=True)
     class_names = test_metrics["class_names"]
 
+    # Export JSON metrics dictionary and plain-text classification summary
     metrics_to_save = dict(test_metrics)
     metrics_to_save["test_loss"] = float(test_loss)
     report_text = metrics_to_save.pop("classification_report")
@@ -254,7 +314,7 @@ def save_test_artifacts(
     with open(output_dir / "classification_report.txt", "w", encoding="utf-8") as f:
         f.write(report_text)
         f.write(
-            f"\nAccuracy:        {test_metrics['accuracy']*100:.2f}% "
+            f"\nAccuracy:        {test_metrics['accuracy'] * 100:.2f}% "
             f"({test_metrics['correct']}/{test_metrics['total']})\n"
         )
         f.write(f"Macro Precision: {test_metrics['macro_precision']:.4f}\n")
@@ -262,6 +322,7 @@ def save_test_artifacts(
         f.write(f"Macro F1-Score:  {test_metrics['macro_f1']:.4f}\n")
         f.write(f"Macro AUROC:     {test_metrics['macro_auroc']:.4f}\n")
 
+    # Export confusion matrix, all predictions, and misclassified-only CSVs
     cm_df = pd.DataFrame(
         test_metrics["confusion_matrix"],
         index=[f"true_{c}" for c in class_names],
@@ -275,6 +336,7 @@ def save_test_artifacts(
     errors_df = build_error_analysis_dataframe(preds_df)
     errors_df.to_csv(output_dir / "misclassified_test_samples.csv", index=False)
 
+    # Render all four diagnostic plots using pretty backbone display names
     pretty_model = {
         "swin_t": "Swin-Tiny",
         "swin_s": "Swin-Small",
@@ -285,7 +347,10 @@ def save_test_artifacts(
         np.array(test_metrics["confusion_matrix"]),
         class_names=class_names,
         save_path=output_dir / "confusion_matrix.png",
-        title=f"4x4 Confusion Matrix — {pretty_model} on BDNeuro-MRI Test Set (n={test_metrics['total']})",
+        title=(
+            f"4x4 Confusion Matrix — {pretty_model} on BDNeuro-MRI Test Set "
+            f"(n={test_metrics['total']})"
+        ),
     )
     plot_roc_curves(
         y_true=y_true,
@@ -306,9 +371,20 @@ def save_test_artifacts(
     )
 
 
+# ---------------------------------------------------------------------------
+# Block 8: Command-Line Interface Argument Parser (Synced to TrainConfig v2)
+# ---------------------------------------------------------------------------
+# Pulls every default directly from `TrainConfig()` in `src/config.py` so CLI
+# flags and dataclass defaults never drift out of sync. Exposes full control
+# over backbone choice, epochs, batch size, learning rates, regularization,
+# precision, TTA evaluation toggle (`--tta` / `--no-tta`), and random seed.
 def parse_args() -> argparse.Namespace:
+    defaults = TrainConfig()
     parser = argparse.ArgumentParser(
-        description="Train Swin Transformer for 4-class Brain Tumor MRI Classification (BDNeuro-MRI)."
+        description=(
+            "Train Swin Transformer for 4-class Brain Tumor MRI Classification "
+            "(BDNeuro-MRI)."
+        )
     )
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
@@ -316,37 +392,88 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--model",
         type=str,
-        default="swin_b",
+        default=defaults.model_name,
         choices=list(SUPPORTED_MODELS),
-        help="Swin Transformer backbone variant (default: swin_b).",
+        help=f"Swin Transformer backbone variant (default: {defaults.model_name}).",
     )
-    parser.add_argument("--no-pretrained", action="store_true", help="Train from scratch (no ImageNet weights).")
-    parser.add_argument("--epochs", type=int, default=25)
-    parser.add_argument("--batch-size", type=int, default=16)
-    parser.add_argument("--grad-accum", type=int, default=2, help="Gradient accumulation steps.")
-    parser.add_argument("--lr", type=float, default=5e-5, help="Backbone peak learning rate.")
-    parser.add_argument("--head-lr-mult", type=float, default=5.0, help="LR multiplier for the new classification head.")
-    parser.add_argument("--weight-decay", type=float, default=0.05)
-    parser.add_argument("--dropout", type=float, default=0.2)
-    parser.add_argument("--label-smoothing", type=float, default=0.1)
-    parser.add_argument("--warmup-epochs", type=int, default=2)
-    parser.add_argument("--min-lr", type=float, default=1e-6)
-    parser.add_argument("--grad-clip", type=float, default=1.0)
-    parser.add_argument("--patience", type=int, default=8, help="Early stopping patience (epochs).")
-    parser.add_argument("--class-weights", action="store_true", help="Apply inverse-frequency class weights to loss.")
+    parser.add_argument(
+        "--no-pretrained",
+        action="store_true",
+        help="Train from scratch without ImageNet-1K pretrained weights.",
+    )
+    parser.add_argument("--epochs", type=int, default=defaults.epochs)
+    parser.add_argument("--batch-size", type=int, default=defaults.batch_size)
+    parser.add_argument(
+        "--grad-accum",
+        type=int,
+        default=defaults.grad_accum_steps,
+        help="Gradient accumulation steps.",
+    )
+    parser.add_argument(
+        "--lr",
+        type=float,
+        default=defaults.lr,
+        help="Backbone peak learning rate.",
+    )
+    parser.add_argument(
+        "--head-lr-mult",
+        type=float,
+        default=defaults.head_lr_mult,
+        help="LR multiplier for the newly initialized classification head.",
+    )
+    parser.add_argument("--weight-decay", type=float, default=defaults.weight_decay)
+    parser.add_argument("--dropout", type=float, default=defaults.dropout)
+    parser.add_argument(
+        "--label-smoothing", type=float, default=defaults.label_smoothing
+    )
+    parser.add_argument("--warmup-epochs", type=int, default=defaults.warmup_epochs)
+    parser.add_argument("--min-lr", type=float, default=defaults.min_lr)
+    parser.add_argument("--grad-clip", type=float, default=defaults.grad_clip_norm)
+    parser.add_argument(
+        "--patience",
+        type=int,
+        default=defaults.early_stopping_patience,
+        help="Early stopping patience (epochs without val Macro-F1 gain).",
+    )
+    parser.add_argument(
+        "--class-weights",
+        action="store_true",
+        help="Apply inverse-frequency class weights to training cross-entropy loss.",
+    )
+    parser.add_argument(
+        "--tta",
+        action=argparse.BooleanOptionalAction,
+        default=defaults.use_tta,
+        help="Enable/disable horizontal-flip TTA for final held-out test evaluation.",
+    )
     parser.add_argument(
         "--precision",
         type=str,
-        default="auto",
+        default=defaults.precision,
         choices=["auto", "fp32", "fp16"],
         help="Training precision ('auto' uses FP32 on Pascal sm_61 and FP16 AMP on Volta+).",
     )
-    parser.add_argument("--num-workers", type=int, default=4)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--num-workers", type=int, default=defaults.num_workers)
+    parser.add_argument("--seed", type=int, default=defaults.seed)
     return parser.parse_args()
 
 
+# ---------------------------------------------------------------------------
+# Block 9: Main End-to-End Fine-Tuning & Held-Out Test Pipeline
+# ---------------------------------------------------------------------------
+# Orchestrates the entire experiment lifecycle in six sequential phases:
+#   Phase 9.1: Parse CLI arguments, build `TrainConfig`, seed RNGs & select device.
+#   Phase 9.2: Load train/val/test DataLoaders and print class counts.
+#   Phase 9.3: Build adapted Swin model, loss functions, AdamW, and LR schedule.
+#   Phase 9.4: Save full `config.json` manifest before training begins.
+#   Phase 9.5: Run epoch loop with validation, best-Macro-F1 checkpointing,
+#              history logging, and early stopping.
+#   Phase 9.6: Plot training curves, reload `best_model.pt`, evaluate once on
+#              the untouched 889-scan held-out test set, and save all artifacts.
 def main() -> None:
+    # -----------------------------------------------------------------------
+    # Phase 9.1: Experiment Setup, Hardware Detection, and Reproducibility
+    # -----------------------------------------------------------------------
     args = parse_args()
     run_name = args.run_name or f"{args.model}_bdneuro"
     run_dir = args.output_dir / run_name
@@ -370,6 +497,7 @@ def main() -> None:
         grad_clip_norm=args.grad_clip,
         early_stopping_patience=args.patience,
         use_class_weights=args.class_weights,
+        use_tta=args.tta,
         precision=args.precision,
         num_workers=args.num_workers,
         seed=args.seed,
@@ -381,6 +509,7 @@ def main() -> None:
         torch.backends.cudnn.benchmark = True
     use_amp = resolve_precision(cfg.precision, device)
 
+    # Display hardware banner and active experiment configuration
     print("=" * 72)
     print("BDNeuro-MRI Brain Tumor Classification — Swin Transformer Fine-Tuning")
     print("=" * 72)
@@ -392,13 +521,20 @@ def main() -> None:
     else:
         print("Device:      CPU")
     print(f"Precision:   {'FP16 AMP' if use_amp else 'FP32'}")
-    print(f"Backbone:    {cfg.model_name} (pretrained={cfg.pretrained}, dropout={cfg.dropout})")
+    print(
+        f"Backbone:    {cfg.model_name} "
+        f"(pretrained={cfg.pretrained}, dropout={cfg.dropout})"
+    )
     print(
         f"Batch size:  {cfg.batch_size} x {cfg.grad_accum_steps} accum "
         f"= {cfg.batch_size * cfg.grad_accum_steps} effective"
     )
+    print(f"Test TTA:    {cfg.use_tta}")
     print(f"Output dir:  {run_dir}")
 
+    # -----------------------------------------------------------------------
+    # Phase 9.2: Load BDNeuro-MRI Splits and Verify Class Distribution
+    # -----------------------------------------------------------------------
     loaders, ds_dict = build_dataloaders(
         data_dir=cfg.data_dir,
         image_size=cfg.image_size,
@@ -414,6 +550,9 @@ def main() -> None:
     for split, counts in summary.items():
         print(f"  {split:5s}: {counts}")
 
+    # -----------------------------------------------------------------------
+    # Phase 9.3: Build Model, Loss Functions, AdamW Optimizer, and LR Schedule
+    # -----------------------------------------------------------------------
     model = build_swin_classifier(
         model_name=cfg.model_name,
         num_classes=cfg.num_classes,
@@ -423,6 +562,7 @@ def main() -> None:
     total_params, trainable_params = count_parameters(model)
     print(f"\nParameters:  {total_params:,} total | {trainable_params:,} trainable")
 
+    # Training uses label-smoothed CE; validation/test use standard unsmoothed CE
     class_weight_tensor = (
         compute_class_weights(ds_dict["train"]).to(device)
         if cfg.use_class_weights
@@ -434,6 +574,7 @@ def main() -> None:
     )
     eval_criterion = nn.CrossEntropyLoss()
 
+    # Configure AdamW with 4 differential-LR / selective-weight-decay groups
     param_groups = build_optimizer_param_groups(
         model=model,
         lr=cfg.lr,
@@ -442,6 +583,7 @@ def main() -> None:
     )
     optimizer = torch.optim.AdamW(param_groups)
 
+    # Configure step-wise 2-epoch linear warmup + cosine LR decay to min_lr
     steps_per_epoch = math.ceil(len(loaders["train"]) / cfg.grad_accum_steps)
     total_steps = steps_per_epoch * cfg.epochs
     warmup_steps = steps_per_epoch * cfg.warmup_epochs
@@ -454,6 +596,9 @@ def main() -> None:
     )
     scaler = torch.amp.GradScaler("cuda") if use_amp else None
 
+    # -----------------------------------------------------------------------
+    # Phase 9.4: Archive Complete Run Metadata to `config.json`
+    # -----------------------------------------------------------------------
     with open(run_dir / "config.json", "w", encoding="utf-8") as f:
         json.dump(
             {
@@ -468,6 +613,9 @@ def main() -> None:
             indent=2,
         )
 
+    # -----------------------------------------------------------------------
+    # Phase 9.5: Main Training Loop with Checkpointing & Early Stopping
+    # -----------------------------------------------------------------------
     history: List[Dict[str, Any]] = []
     best_val_f1 = -1.0
     best_val_loss = float("inf")
@@ -480,6 +628,8 @@ def main() -> None:
 
     for epoch in range(1, cfg.epochs + 1):
         ep_start = time.time()
+
+        # Train for one full pass over the augmented 4,160-scan training split
         train_loss, train_acc = train_one_epoch(
             model=model,
             loader=loaders["train"],
@@ -495,6 +645,7 @@ def main() -> None:
             total_epochs=cfg.epochs,
         )
 
+        # Evaluate on the untouched 892-scan validation split
         val_loss, val_metrics, _, _, _ = evaluate_split(
             model=model,
             loader=loaders["val"],
@@ -507,6 +658,7 @@ def main() -> None:
         ep_time = time.time() - ep_start
         current_lr = optimizer.param_groups[0]["lr"]
 
+        # Record all epoch metrics for CSV/JSON export and learning-curve plots
         row = {
             "epoch": epoch,
             "lr": current_lr,
@@ -522,6 +674,7 @@ def main() -> None:
         }
         history.append(row)
 
+        # Select best checkpoint by Validation Macro-F1 (lower val_loss breaks ties)
         val_f1 = val_metrics["macro_f1"]
         improved = (val_f1 > best_val_f1 + 1e-6) or (
             abs(val_f1 - best_val_f1) <= 1e-6 and val_loss < best_val_loss
@@ -555,11 +708,12 @@ def main() -> None:
         else:
             epochs_without_improvement += 1
 
+        # Print per-epoch training/validation status line and flush history files
         print(
             f"Epoch {epoch:02d}/{cfg.epochs:02d} ({ep_time:5.1f}s) | "
             f"LR {current_lr:.2e} | "
-            f"Train Loss {train_loss:.4f} Acc {train_acc*100:6.2f}% | "
-            f"Val Loss {val_loss:.4f} Acc {val_metrics['accuracy']*100:6.2f}% "
+            f"Train Loss {train_loss:.4f} Acc {train_acc * 100:6.2f}% | "
+            f"Val Loss {val_loss:.4f} Acc {val_metrics['accuracy'] * 100:6.2f}% "
             f"F1 {val_f1:.4f} AUROC {val_metrics['macro_auroc']:.4f}{marker}",
             flush=True,
         )
@@ -568,6 +722,7 @@ def main() -> None:
         with open(run_dir / "history.json", "w", encoding="utf-8") as f:
             json.dump(history, f, indent=2)
 
+        # Halt early if validation Macro-F1 plateaus for `patience` epochs
         if epochs_without_improvement >= cfg.early_stopping_patience:
             print(
                 f"\nEarly stopping triggered at epoch {epoch} "
@@ -581,13 +736,16 @@ def main() -> None:
         f"Best validation epoch: {best_epoch} (Macro-F1 = {best_val_f1:.4f})."
     )
 
+    # -----------------------------------------------------------------------
+    # Phase 9.6: Plot Learning Curves & Run Final Held-Out Test Evaluation
+    # -----------------------------------------------------------------------
     plot_training_curves(
         history=history,
         best_epoch=best_epoch,
         save_path=run_dir / "training_curves.png",
     )
 
-    # Reload best checkpoint and evaluate on the untouched held-out test set (889 scans)
+    # Reload best saved checkpoint weights before touching the 889-scan test set
     print("\nLoading best checkpoint for held-out test evaluation...")
     checkpoint = torch.load(best_ckpt_path, map_location=device, weights_only=False)
     model.load_state_dict(checkpoint["model_state_dict"])
@@ -599,9 +757,11 @@ def main() -> None:
         device=device,
         class_names=class_names,
         use_amp=use_amp,
+        tta=cfg.use_tta,
         desc="held-out test",
     )
 
+    # Export all final test metrics, CSV tables, and diagnostic charts
     test_filepaths = [path for path, _label in ds_dict["test"].samples]
     save_test_artifacts(
         output_dir=run_dir,
@@ -614,11 +774,12 @@ def main() -> None:
         y_prob=y_prob,
     )
 
+    # Print final summary scorecard to the terminal
     print("\n" + "=" * 72)
-    print("HELD-OUT TEST SET RESULTS (BDNeuro-MRI, n = 889)")
+    print(f"HELD-OUT TEST SET RESULTS (BDNeuro-MRI, n = 889, TTA = {cfg.use_tta})")
     print("=" * 72)
     print(
-        f"Test Accuracy:   {test_metrics['accuracy']*100:.2f}% "
+        f"Test Accuracy:   {test_metrics['accuracy'] * 100:.2f}% "
         f"({test_metrics['correct']}/{test_metrics['total']})"
     )
     print(f"Macro Precision: {test_metrics['macro_precision']:.4f}")
@@ -631,5 +792,11 @@ def main() -> None:
     print(f"All artifacts saved to: {run_dir}")
 
 
+# ---------------------------------------------------------------------------
+# Block 10: Direct Script Entry Point
+# ---------------------------------------------------------------------------
+# Executes `main()` only when `train.py` is run directly (not when imported by
+# `evaluate.py` to reuse `evaluate_split`, `resolve_precision`, and
+# `save_test_artifacts`).
 if __name__ == "__main__":
     main()

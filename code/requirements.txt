@@ -1,12 +1,36 @@
-# Core deep learning (Python 3.15 requires PyTorch >= 2.15 and torchvision >= 0.29)
+# ===========================================================================
+# Brain Tumor MRI Swin Transformer — Python Dependencies (`requirements.txt`)
+# ===========================================================================
+
+# ---------------------------------------------------------------------------
+# Block 1: Core Deep Learning Framework (PyTorch + TorchVision)
+# ---------------------------------------------------------------------------
+# Provides tensor execution, automatic differentiation, AdamW optimization,
+# Swin Transformer pretrained weights (`swin_t`, `swin_s`, `swin_b`), and image
+# preprocessing/augmentation pipelines. Python 3.15 requires PyTorch >= 2.15
+# and TorchVision >= 0.29 (for legacy Pascal sm_61 CUDA GPUs on Python 3.12,
+# install torch==2.6.0 torchvision==0.21.0 with CUDA 12.4 wheels instead).
 torch>=2.15.0
 torchvision>=0.29.0
 
-# Data, metrics, and visualization
+# ---------------------------------------------------------------------------
+# Block 2: Numerical Computing, Image I/O, and Clinical Evaluation Metrics
+# ---------------------------------------------------------------------------
+# - numpy:        fast array math for class weights, confusion matrices, scores
+# - pillow:       safe decoding and RGB conversion of grayscale/RGB MRI scans
+# - scikit-learn: accuracy, macro/weighted precision/recall/F1, OvR AUROC, ROC
+# - pandas:       structured CSV audit tables (history, predictions, errors)
 numpy>=1.26,<3
 pillow>=10.0
 scikit-learn>=1.5
 pandas>=2.2
+
+# ---------------------------------------------------------------------------
+# Block 3: Publication-Quality Visualization and Progress Monitoring
+# ---------------------------------------------------------------------------
+# - matplotlib: headless high-DPI rendering of learning curves, ROC, error grid
+# - seaborn:    clean statistical themes and annotated 4x4 confusion heatmap
+# - tqdm:       live epoch/batch progress bars with loss, accuracy, and LR
 matplotlib>=3.9
 seaborn>=0.13
 tqdm>=4.66
